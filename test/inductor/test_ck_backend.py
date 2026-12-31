@@ -212,6 +212,44 @@ class TestCKBackend(TestCase):
 
     @unittest.skipIf(not torch.version.hip, "ROCM only")
     @unittest.mock.patch.dict(os.environ, _test_env)
+    def test_max_autotune_cktile_n_is_not_a_tile_multiple(self):
+        """
+        N = 1000 is a multiple of the widest vector load and of no block tile,
+        so only the N-padded instances can run it. An instance ck_tile rejects
+        throws out of the generated function instead of scoring +inf, and with
+        no profiling cap and no autotune subprocess every offered instance is
+        called in this process: one that ck_tile refuses takes the test with
+        it rather than quietly losing the benchmark.
+        """
+        tensor_options = {"device": "cuda", "dtype": torch.bfloat16}
+
+        a = torch.rand(2240, 256, **tensor_options)
+        b = torch.rand(256, 1000, **tensor_options)
+        expected = a @ b
+
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "autotune_in_subproc": False,
+                    "max_autotune_gemm_backends": "CKTILE",
+                    "compile_threads": 16,
+                    "rocm.ck_tile_max_profiling_configs": None,
+                    "rocm.ck_dir": self.ck_dir,
+                }
+            ),
+            tf32_off(),
+        ):
+            compiled_mm = torch.compile(lambda x, w: x @ w, dynamic=False)
+            actual, codes = run_and_get_code(compiled_mm, a, b)
+
+        torch.testing.assert_close(actual, expected)
+        # Without this the test passes on a fallback to ATen, which is what
+        # happens when every CK-Tile choice is rejected.
+        FileCheck().check("rocm_").run(codes[0])
+
+    @unittest.skipIf(not torch.version.hip, "ROCM only")
+    @unittest.mock.patch.dict(os.environ, _test_env)
     @parametrize("num_gemms", (1, 2))
     @skipIfRocmVersionLessThan((10, 3))
     def test_max_autotune_ck_backend_cpp_wrapper(self, num_gemms):
