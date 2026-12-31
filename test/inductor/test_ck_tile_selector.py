@@ -182,5 +182,38 @@ class TestCKTileSourceIdentity(TestCase):
             self.assertEqual(self._fingerprint(), "unknown")
 
 
+@instantiate_parametrized_tests
+class TestCKTileGenOps(TestCase):
+    """
+    gen_ops has to answer "no instance fits this GEMM" rather than raise: every
+    caller is a lowering, and a cap is a profiling knob, not a correctness one.
+    """
+
+    # Each of these leaves filter_op with nothing to return: fp32 is not a
+    # CK-Tile GEMM dtype, and the K and N cases fail the vector-load alignment
+    # of every instance.
+    _EMPTY = {
+        "fp32": {"dtype": torch.float32},
+        "unaligned_k": {"k": 1001},
+        "unaligned_n": {"n": 1001},
+    }
+
+    @parametrize("case", tuple(_EMPTY))
+    @parametrize("max_configs", (None, 8))
+    def test_no_instance_fits(self, case, max_configs):
+        template = _make_template(**self._EMPTY[case])
+        with config.patch({"rocm.ck_tile_max_profiling_configs": max_configs}):
+            self.assertEqual(template.gen_ops(), [])
+
+    @parametrize("max_configs", (None, 8))
+    def test_instances_that_fit_are_unaffected(self, max_configs):
+        template = _make_template()
+        with config.patch({"rocm.ck_tile_max_profiling_configs": max_configs}):
+            instances = template.gen_ops()
+        self.assertTrue(instances)
+        if max_configs is not None:
+            self.assertEqual(len(instances), max_configs)
+
+
 if __name__ == "__main__":
     run_tests()

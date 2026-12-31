@@ -993,6 +993,12 @@ class CKTileGemmTemplate(CKTileTemplate):
                 "Please check if the library is installed."
             )
         filtered_instances = list(filter(self.filter_op, instances))
+        if not filtered_instances:
+            # No instance fits this GEMM: fp32 operands, or a K or N that no
+            # instance can pad to. There is nothing to sample, and the
+            # stratified branch below would divide by the number of strata.
+            log.debug("no ck tile instances passed the filter")
+            return []
         # NB: when using a fixed list order, most likely we will pick the subset of instances
         # which are very similar to each other. Stratified sampling ensures coverage of
         # different pipeline/epilogue combinations while still randomizing within each stratum.
