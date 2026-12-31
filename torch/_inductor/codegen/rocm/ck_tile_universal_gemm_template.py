@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 import torch
 from torch._inductor import config
+from torch._inductor.codegen.rocm import ck_tile_selection
 from torch._inductor.codegen.rocm.ck_tile_template import CKTileTemplate
 from torch._inductor.codegen.rocm.compile_command import _rocm_header_search_dirs
 from torch._inductor.codegen.rocm.rocm_kernel import ROCmTemplateKernel
@@ -1262,6 +1263,10 @@ class CKTileGemmTemplate(CKTileTemplate):
             # stratified branch below would divide by the number of strata.
             log.debug("no ck tile instances passed the filter")
             return []
+        selected = self._select_ops(instances, filtered_instances)
+        if selected is not None:
+            log.debug("selected %d ck instances: %s", len(selected), selected)
+            return selected
         # NB: when using a fixed list order, most likely we will pick the subset of instances
         # which are very similar to each other. Stratified sampling ensures coverage of
         # different pipeline/epilogue combinations while still randomizing within each stratum.
@@ -1305,6 +1310,35 @@ class CKTileGemmTemplate(CKTileTemplate):
             chosen_instances,
         )
         return chosen_instances
+
+    def _select_ops(self, instances, eligible):
+        """
+        The instances config.rocm.ck_tile_selection_policy picks, best first, or
+        None to sample as if the policy were "off".
+        """
+        policy = config.rocm.ck_tile_selection_policy
+        if policy == "off":
+            return None
+        problem = self.gemm_problem()
+        if not all(is_static_int(d) for d in (problem.M, problem.N, problem.K)):
+            return None
+        op = eligible[0]
+        request = ck_tile_selection.SelectionRequest(
+            arch=self._target_arch(),
+            dtype=op.datatype_a,
+            layout=op.layout_repr(),
+            M=int(problem.M),
+            N=int(problem.N),
+            K=int(problem.K),
+        )
+        return ck_tile_selection.select(
+            eligible,
+            map(ck_tile_selection.family_id, instances),
+            request,
+            policy,
+            config.rocm.ck_tile_selection_budget,
+            config.rocm.ck_tile_selection_model,
+        )
 
     @staticmethod
     def add_choices(
