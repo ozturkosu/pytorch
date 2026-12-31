@@ -267,11 +267,43 @@ class ROCmTemplateCaller(ChoiceCaller):
     def call_name(self) -> str:
         return f"rocm_template_kernels.{self.name}"
 
-    def hash_key(self) -> str:
+    def runtime_arg_items(self) -> list[tuple[str, Any]]:
+        """The runtime argument values this caller was generated with, in order.
+
+        These are kernel arguments rather than template parameters: one rendered
+        source serves every value of them (CK-Tile's ``kBatch`` is the only one
+        today), so they separate choices but not compilations.
+        """
+        info_kwargs = self.info_kwargs or {}
+        return [
+            (arg.name, info_kwargs[arg.name])
+            for arg in self.template.get_runtime_arg_info()
+            if arg.name in info_kwargs
+        ]
+
+    def kernel_hash_key(self) -> str:
+        """Identity of the compiled kernel, without the runtime arguments.
+
+        Callers that differ only in runtime arguments share one rendered source,
+        so this key keeps `select_algorithm` compiling that source once.
+        """
         return "-".join(
             [
                 self.category,
                 self.bmreq.hash_key,
+            ]
+        )
+
+    def hash_key(self) -> str:
+        """Identity of the choice, including the runtime arguments.
+
+        This keys the on-disk timing cache, which would otherwise hold a single
+        timing for every runtime argument value of one kernel.
+        """
+        return "-".join(
+            [
+                self.kernel_hash_key(),
+                *(f"{name}={value}" for name, value in self.runtime_arg_items()),
             ]
         )
 
@@ -281,6 +313,7 @@ class ROCmTemplateCaller(ChoiceCaller):
             "backend": "ROCm",
             "name": self.name,
             **dict(self.info_kwargs["op"].dict_items()),  # type: ignore[union-attr, index]
+            **dict(self.runtime_arg_items()),
         }
 
     def output_node(self) -> TensorBox:

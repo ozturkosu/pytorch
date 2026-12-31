@@ -240,8 +240,11 @@ class TestCKBackend(TestCase):
     @unittest.mock.patch.dict(os.environ, _test_env)
     @parametrize(
         "max_autotune_gemm_backends",
-        ("CK", "ATen,CK"),
-        name_fn=lambda b: "standalone" if b == "CK" else "fallback",
+        ("CK", "ATen,CK", "CKTILE", "ATen,CKTILE"),
+        name_fn=lambda b: (
+            ("fallback" if "ATen" in b else "standalone")
+            + ("_cktile" if "CKTILE" in b else "")
+        ),
     )
     @parametrize("autotune_in_subproc", (True,))
     def test_max_autotune_precompile_matmul_dynamic(
@@ -249,6 +252,10 @@ class TestCKBackend(TestCase):
     ):
         """
         Test matmul with dynamic shapes
+
+        M is dynamic, so every size rule that reads it is skipped when the
+        instance is picked; the compiled kernel then has to serve both of the
+        sizes called below.
         """
 
         tensor_options = {"device": "cuda", "dtype": torch.bfloat16}
@@ -288,6 +295,82 @@ class TestCKBackend(TestCase):
             Y1_compiled = compiled_mm(a1, b)
             Y1 = a1 @ b
             torch.testing.assert_close(Y1_compiled, Y1)
+
+    @unittest.skipIf(not torch.version.hip, "ROCM only")
+    @unittest.mock.patch.dict(os.environ, _test_env)
+    def test_max_autotune_cktile_n_is_not_a_tile_multiple(self):
+        """
+        N = 1000 is a multiple of the widest vector load and of no block tile,
+        so only the N-padded instances can run it. An instance ck_tile rejects
+        throws out of the generated function instead of scoring +inf, and with
+        no profiling cap and no autotune subprocess every offered instance is
+        called in this process: one that ck_tile refuses takes the test with
+        it rather than quietly losing the benchmark.
+        """
+        tensor_options = {"device": "cuda", "dtype": torch.bfloat16}
+
+        a = torch.rand(2240, 256, **tensor_options)
+        b = torch.rand(256, 1000, **tensor_options)
+        expected = a @ b
+
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "autotune_in_subproc": False,
+                    "max_autotune_gemm_backends": "CKTILE",
+                    "compile_threads": 16,
+                    "rocm.ck_tile_max_profiling_configs": None,
+                    "rocm.ck_dir": self.ck_dir,
+                }
+            ),
+            tf32_off(),
+        ):
+            compiled_mm = torch.compile(lambda x, w: x @ w, dynamic=False)
+            actual, codes = run_and_get_code(compiled_mm, a, b)
+
+        torch.testing.assert_close(actual, expected)
+        # Without this the test passes on a fallback to ATen, which is what
+        # happens when every CK-Tile choice is rejected.
+        FileCheck().check("rocm_").run(codes[0])
+
+    @unittest.skipIf(not torch.version.hip, "ROCM only")
+    @unittest.mock.patch.dict(os.environ, _test_env)
+    def test_max_autotune_cktile_rejected_instance_scores_inf(self):
+        """
+        kBatch = 32 asks for 32 splits of a K that has 16 K warp tiles in it,
+        which ck_tile refuses. Offer the CK-Tile choices with nothing else, in
+        this process: each has to score +inf and leave the ATen choice the
+        winner rather than take the process down with it.
+        """
+        from torch._inductor.codegen.rocm.ck_tile_universal_gemm_template import (
+            CKTileGemmTemplate,
+        )
+
+        tensor_options = {"device": "cuda", "dtype": torch.bfloat16}
+
+        a = torch.rand(2240, 256, **tensor_options)
+        b = torch.rand(256, 2048, **tensor_options)
+        expected = a @ b
+
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "autotune_in_subproc": False,
+                    "max_autotune_gemm_backends": "ATen,CKTILE",
+                    "compile_threads": 16,
+                    "rocm.ck_tile_max_profiling_configs": 2,
+                    "rocm.ck_dir": self.ck_dir,
+                }
+            ),
+            patch.object(CKTileGemmTemplate, "k_batch_choices", lambda self, op: (32,)),
+            tf32_off(),
+        ):
+            compiled_mm = torch.compile(lambda x, w: x @ w, dynamic=False)
+            actual = compiled_mm(a, b)
+
+        torch.testing.assert_close(actual, expected)
 
     @unittest.skipIf(not torch.version.hip, "ROCM only")
     @unittest.mock.patch.dict(os.environ, _test_env)
