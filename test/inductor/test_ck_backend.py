@@ -154,8 +154,11 @@ class TestCKBackend(TestCase):
     @unittest.mock.patch.dict(os.environ, _test_env)
     @parametrize(
         "max_autotune_gemm_backends",
-        ("CK", "ATen,CK"),
-        name_fn=lambda b: "standalone" if b == "CK" else "fallback",
+        ("CK", "ATen,CK", "CKTILE", "ATen,CKTILE"),
+        name_fn=lambda b: (
+            ("fallback" if "ATen" in b else "standalone")
+            + ("_cktile" if "CKTILE" in b else "")
+        ),
     )
     @parametrize("autotune_in_subproc", (True,))
     def test_max_autotune_precompile_matmul_dynamic(
@@ -163,6 +166,10 @@ class TestCKBackend(TestCase):
     ):
         """
         Test matmul with dynamic shapes
+
+        M is dynamic, so every size rule that reads it is skipped when the
+        instance is picked; the compiled kernel then has to serve both of the
+        sizes called below.
         """
 
         tensor_options = {"device": "cuda", "dtype": torch.bfloat16}
