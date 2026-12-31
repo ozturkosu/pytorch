@@ -5,8 +5,9 @@ import logging
 import os
 import random
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from torch._inductor import config
@@ -246,6 +247,331 @@ class CKTileGemmOperation:
 
     def dict_items(self):
         return asdict(self).items()
+
+
+@dataclass(frozen=True)
+class CKTileGemmProblem:
+    """The GEMM an instance has to serve, as plain data.
+
+    Everything the validity rules read, so that they are pure functions of
+    (instance, kBatch, problem). A dimension is an integer or a symbolic
+    expression; a datatype or a layout is None when the operand has no ck_tile
+    equivalent, which no instance matches.
+    """
+
+    M: Any
+    N: Any
+    K: Any
+
+    datatype_a: str | None
+    datatype_b: str | None
+    datatype_c: str | None
+
+    layout_a: str | None
+    layout_b: str | None
+    layout_c: str | None
+
+    # Whether the ck_tile headers these kernels compile against expose the v2
+    # universal GEMM API.
+    v2_api: bool
+
+
+class CKTileValidity(NamedTuple):
+    valid: bool
+    # Empty when valid, otherwise "<rule id>: <why not>".
+    reason: str
+
+
+def _divides(divisor: int, dim_size) -> bool:
+    """Whether `divisor` divides `dim_size`, skipping a symbolic dimension."""
+    return not is_static_int(dim_size) or dim_size % divisor == 0
+
+
+def _max_alignment(contiguous_elements_per_tile, elements_per_thread, ck_dtype):
+    for vector_load_bytes in (16, 8, 4, 2, 1):
+        alignment = vector_load_bytes // CKTileTemplate.ck_dtype_to_size[ck_dtype]
+        if (
+            alignment > 0
+            and contiguous_elements_per_tile % alignment == 0
+            and elements_per_thread % alignment == 0
+        ):
+            return alignment
+    raise AssertionError(f"No vector load width fits {ck_dtype}")
+
+
+def _vector_sizes_ab(op: "CKTileGemmOperation") -> tuple[int, int]:
+    """Widest A and B global load of the instance, in tensor elements."""
+    threads_per_block = (
+        op.warp_m * op.warp_n * op.warp_k * CKTileTemplate.gfx9_threads_per_warp
+    )
+    return (
+        _max_alignment(
+            op.tile_k if op.layout_a == "Row" else op.tile_m,
+            op.tile_m * op.tile_k / threads_per_block,
+            op.datatype_a,
+        ),
+        _max_alignment(
+            op.tile_n if op.layout_b == "Row" else op.tile_k,
+            op.tile_n * op.tile_k / threads_per_block,
+            op.datatype_b,
+        ),
+    )
+
+
+def _vector_size_c(op: "CKTileGemmOperation") -> int:
+    """How many elements the epilogue stores at once, GetVectorSizeC().
+
+    The `default` epilogue writes C one tensor element at a time; the
+    `cshuffle` epilogue is instantiated without a fixed vector size, so it
+    writes 16 bytes at a time.
+    """
+    if op.epilogue == "CShuffle":
+        return 16 // CKTileTemplate.ck_dtype_to_size[op.datatype_c]
+    return 1
+
+
+# Validity rules. Each mirrors a `return false` of the host-side check
+# ck_tile::UniversalGemmKernel::IsSupportedArgument, so that the instances we
+# offer to autotuning and the instances ck_tile accepts cannot drift apart
+# check by check. Line numbers in the docstrings are
+# ck_tile/ops/gemm/kernel/universal_gemm_kernel.hpp at the ck_tile commit these
+# were read from, e2daf442864cfcbdedcaf891ebdaf5051ef481d0. The rule ids name
+# the rules in the tests.
+_ValidityRule = Callable[["CKTileGemmOperation", int, "CKTileGemmProblem"], str | None]
+
+
+def _rule_v1_dtypes_and_layouts(op, k_batch, problem):
+    """V1: the instance is built for these operand datatypes and layouts.
+
+    Not a check of IsSupportedArgument: it is the kernel's signature.
+    """
+    for field in (
+        "datatype_a",
+        "datatype_b",
+        "datatype_c",
+        "layout_a",
+        "layout_b",
+        "layout_c",
+    ):
+        expected = getattr(problem, field)
+        if getattr(op, field) != expected:
+            return f"{field} is not {expected}"
+    return None
+
+
+def _rule_v2_cshuffle_needs_v2_api(op, k_batch, problem):
+    """V2: the CShuffle epilogue needs the v2 universal GEMM API.
+
+    Pre-v2 CShuffleEpilogueProblem takes a memory_operation_enum argument with
+    no default, which we don't emit, so those instances don't compile. ck_tile
+    dropped it one release after it simplified UniversalGemmPipelineProblem, so
+    a snapshot taken between the two is misclassified as supported here; both
+    shipped ROCm releases are on one side or the other.
+    """
+    if op.epilogue == "CShuffle" and not problem.v2_api:
+        return "the CShuffle epilogue needs the v2 universal GEMM API"
+    return None
+
+
+def _rule_v3_block_tile_divisible(op, k_batch, problem):
+    """V3: the block tile is a multiple of warps x warp tile in each dimension.
+
+    Not evaluated: it reads the instance alone, and every instance ops()
+    enumerates passes it.
+    """
+    if op.tile_m % (op.warp_m * op.warp_tile_m) != 0:
+        return f"tile_m={op.tile_m} is not a multiple of the M warp tiles"
+    if op.tile_n % (op.warp_n * op.warp_tile_n) != 0:
+        return f"tile_n={op.tile_n} is not a multiple of the N warp tiles"
+    if op.tile_k % (op.warp_k * op.warp_tile_k) != 0:
+        return f"tile_k={op.tile_k} is not a multiple of the K warp tiles"
+    return None
+
+
+def _rule_v4_lds_budget(op, k_batch, problem):
+    """V4: the A and B stages of one block tile fit in LDS.
+
+    Not evaluated: the budget below is a 64 KB assumption (32 KB for the
+    double-buffered CompV4 pipeline) rather than a number ck_tile reports, and
+    every instance ops() enumerates passes it either way.
+    """
+    budget = 2**15 if op.pipeline == "CompV4" else 2**16
+    staged_bytes = (
+        CKTileTemplate.ck_dtype_to_size[op.datatype_a] * op.tile_m * op.tile_k
+        + CKTileTemplate.ck_dtype_to_size[op.datatype_b] * op.tile_n * op.tile_k
+    )
+    if staged_bytes > budget:
+        return f"{staged_bytes} staged bytes exceed the {budget} byte budget"
+    return None
+
+
+def _rule_v5_vector_alignment(op, k_batch, problem):
+    """V5: every contiguous dimension is a multiple of its vector load size.
+
+    universal_gemm_kernel.hpp:498 and :518 (A), :545 and :567 (B), :638 and
+    :658 (C). Independent of the pad flags: padding changes the tile loop, not
+    the width of a global access.
+    """
+    vector_size_a, vector_size_b = _vector_sizes_ab(op)
+    if op.layout_a == "Row":
+        if not _divides(vector_size_a, problem.K):
+            return f"K={problem.K} is not a multiple of A load {vector_size_a}"
+    elif not _divides(vector_size_a, problem.M):
+        return f"M={problem.M} is not a multiple of A load {vector_size_a}"
+
+    if op.layout_b == "Row":
+        if not _divides(vector_size_b, problem.N):
+            return f"N={problem.N} is not a multiple of B load {vector_size_b}"
+    elif not _divides(vector_size_b, problem.K):
+        return f"K={problem.K} is not a multiple of B load {vector_size_b}"
+
+    vector_size_c = _vector_size_c(op)
+    if op.layout_c == "Row":
+        if not _divides(vector_size_c, problem.N):
+            return f"N={problem.N} is not a multiple of C store {vector_size_c}"
+    elif not _divides(vector_size_c, problem.M):
+        return f"M={problem.M} is not a multiple of C store {vector_size_c}"
+    return None
+
+
+def _rule_v6_n_pad(op, k_batch, problem):
+    """V6: an N that is not a multiple of tile_n needs the N pad flag.
+
+    universal_gemm_kernel.hpp:536 (row-major B) and :629 (row-major C).
+    """
+    if op.layout_b != "Row" and op.layout_c != "Row":
+        return None
+    if op.n_is_padded == "true":
+        return None
+    if not _divides(op.tile_n, problem.N):
+        return (
+            f"N={problem.N} is not a multiple of tile_n={op.tile_n} "
+            "and the N pad flag is off"
+        )
+    return None
+
+
+def _rule_v7_k_pad(op, k_batch, problem):
+    """V7: a K that is not a multiple of tile_k x kBatch needs the K pad flag.
+
+    universal_gemm_kernel.hpp:487 (row-major A) and :556 (column-major B). The
+    epilogue does not enter it: both are checks on the A and B side.
+    """
+    if op.layout_a != "Row" and op.layout_b != "Col":
+        return None
+    if op.k_is_padded == "true":
+        return None
+    if not _divides(op.tile_k * k_batch, problem.K):
+        return (
+            f"K={problem.K} is not a multiple of tile_k x kBatch = "
+            f"{op.tile_k} x {k_batch} and the K pad flag is off"
+        )
+    return None
+
+
+def _rule_v8_split_k_store(op, k_batch, problem):
+    """V8: kBatch > 1 needs an epilogue that can accumulate partial sums.
+
+    universal_gemm_kernel.hpp:457-468: a 16-bit output written by an odd number
+    of elements at a time has no atomic store path, so k_batch has to be 1. The
+    `default` epilogue writes one element at a time.
+    """
+    if k_batch == 1:
+        return None
+    if _vector_size_c(op) % 2 != 0 and op.datatype_c in GEMM_DTYPES:
+        return f"kBatch={k_batch} needs a split-K capable epilogue"
+    return None
+
+
+def _k_batch_domain(k_batch: int) -> str | None:
+    """V9's lower bound, which is ck_tile's domain rather than a check.
+
+    is_valid applies it before any rule because universal_gemm_kernel.hpp:487
+    divides by tile_k x kBatch.
+    """
+    if k_batch < 1:
+        return f"kBatch={k_batch} is below 1"
+    return None
+
+
+def _rule_v9_k_batch_bound(op, k_batch, problem):
+    """V9: 1 <= kBatch <= ceil(K / warp_tile_k).
+
+    universal_gemm_kernel.hpp:470-478.
+    """
+    domain = _k_batch_domain(k_batch)
+    if domain is not None:
+        return domain
+    if not is_static_int(problem.K):
+        return None
+    bound = -(-problem.K // op.warp_tile_k)
+    if k_batch > bound:
+        return f"kBatch={k_batch} is above ceil(K / warp_tile_k)={bound}"
+    return None
+
+
+def _rule_v10_m_pad(op, k_batch, problem):
+    """V10: an M that is not a multiple of tile_m needs the M pad flag.
+
+    universal_gemm_kernel.hpp:509 (column-major A) and :649 (column-major C).
+    ck_tile reads the M pad flag nowhere else on the host side, which is why a
+    row-major A and C need no M rule.
+    """
+    if op.layout_a != "Col" and op.layout_c != "Col":
+        return None
+    if op.m_is_padded == "true":
+        return None
+    if not _divides(op.tile_m, problem.M):
+        return (
+            f"M={problem.M} is not a multiple of tile_m={op.tile_m} "
+            "and the M pad flag is off"
+        )
+    return None
+
+
+# In evaluation order: a rule may rely on the rules above it, so V1 comes first
+# and V5 may index ck_dtype_to_size.
+_VALIDITY_RULES: dict[str, _ValidityRule] = {
+    "V1": _rule_v1_dtypes_and_layouts,
+    "V2": _rule_v2_cshuffle_needs_v2_api,
+    "V3": _rule_v3_block_tile_divisible,
+    "V4": _rule_v4_lds_budget,
+    "V5": _rule_v5_vector_alignment,
+    "V6": _rule_v6_n_pad,
+    "V7": _rule_v7_k_pad,
+    "V8": _rule_v8_split_k_store,
+    "V9": _rule_v9_k_batch_bound,
+    "V10": _rule_v10_m_pad,
+}
+
+# Rules that are listed to keep one rule set but are not evaluated; see their
+# docstrings. They become live when an instance needs them.
+_UNWIRED_VALIDITY_RULES = ("V3", "V4")
+
+# kBatch is a kernel argument, so one compiled instance serves every value.
+_K_BATCH_CHOICES = (1, 2, 4, 8, 16, 32)
+
+
+def is_valid(
+    op: "CKTileGemmOperation", k_batch: int, problem: CKTileGemmProblem
+) -> CKTileValidity:
+    """Whether ck_tile can run `op` at `k_batch` for `problem`.
+
+    A rule that reads a dimension the GEMM node does not know statically is
+    skipped, which is what the per-check `is_static_int` guards did and what
+    keeps dynamic shapes unaffected: the instance is picked once, for every
+    size the symbol will take.
+    """
+    domain = _k_batch_domain(k_batch)
+    if domain is not None:
+        return CKTileValidity(False, f"V9: {domain}")
+    for rule_id, rule in _VALIDITY_RULES.items():
+        if rule_id in _UNWIRED_VALIDITY_RULES:
+            continue
+        reason = rule(op, k_batch, problem)
+        if reason is not None:
+            return CKTileValidity(False, f"{rule_id}: {reason}")
+    return CKTileValidity(True, "")
 
 
 @functools.cache
@@ -503,31 +829,6 @@ class CKTileGemmTemplate(CKTileTemplate):
         )
         return res
 
-    def check_dtypes(self, op: "CKTileGemmOperation"):
-        X_dtype, W_dtype, out_dtype = [
-            T.get_layout().dtype for T in [*self.input_nodes, self.output_node]
-        ]
-        if op.datatype_a != self._TORCH_DTYPE_TO_CK[X_dtype]:
-            return False
-        if op.datatype_b != self._TORCH_DTYPE_TO_CK[W_dtype]:
-            return False
-        if op.datatype_c != self._TORCH_DTYPE_TO_CK[out_dtype]:
-            return False
-        return True
-
-    def check_layouts(self, op: "CKTileGemmOperation"):
-        X_layout, W_layout, out_layout = [
-            torch_layout_to_ck_layout(T.get_layout())
-            for T in [*self.input_nodes, self.output_node]
-        ]
-        if op.layout_a != X_layout:
-            return False
-        if op.layout_b != W_layout:
-            return False
-        if op.layout_c != out_layout:
-            return False
-        return True
-
     def get_gemm_problem_size(self):
         X_size, W_size = [T.get_layout().size for T in [*self.input_nodes]]
 
@@ -536,181 +837,32 @@ class CKTileGemmTemplate(CKTileTemplate):
 
         return M, N, K
 
-    def check_block_tiles(self, op: "CKTileGemmOperation"):
-        """
-        The contiguous dimension of a tensor must be divisible by the block tile size
-        This helper function enforces it for the inputs and the output.
-        """
-        M, N, K = self.get_gemm_problem_size()
-
-        def check(dim_size, tile_size, is_padded):
-            if (
-                is_static_int(dim_size)
-                and dim_size % tile_size != 0
-                and is_padded == "false"
-            ):
-                return False
-            return True
-
-        if op.layout_a == "Row":
-            # handle in kBatch check
-            return True
-        elif op.layout_a == "Col":
-            if not check(M, op.tile_m, op.m_is_padded):
-                return False
-        else:
-            raise AssertionError(f"Invalid layout {op.layout_a=}")
-
-        if op.layout_b == "Row":
-            if not check(N, op.tile_n, op.n_is_padded):
-                return False
-        elif op.layout_b == "Col":
-            # handle in kBatch check
-            return True
-        else:
-            raise AssertionError(f"Invalid {op.layout_b=}")
-
-        if op.layout_c == "Row":
-            if not check(N, op.tile_n, op.n_is_padded):
-                return False
-        elif op.layout_c == "Col":
-            if not check(M, op.tile_m, op.m_is_padded):
-                return False
-        else:
-            raise AssertionError(f"Invalid layout {op.layout_c=}")
-
-        return True
-
-    def check_alignments(self, op: "CKTileGemmOperation"):
-        """
-        The contiguous dimension of a tensor must be divisible by the vector load size.
-        """
-        M, N, K = self.get_gemm_problem_size()
-
-        def max_alignment(contiguous_elements_per_tile, elements_per_thread, ck_dtype):
-            for vector_load_bytes in (16, 8, 4, 2, 1):
-                alignment = vector_load_bytes // self.ck_dtype_to_size[ck_dtype]
-                if (
-                    alignment > 0
-                    and contiguous_elements_per_tile % alignment == 0
-                    and elements_per_thread % alignment == 0
-                ):
-                    return alignment
-
-        threads_per_block = (
-            op.warp_m * op.warp_n * op.warp_k * self.gfx9_threads_per_warp
+    def gemm_problem(self) -> CKTileGemmProblem:
+        """The GEMM this template has to serve, as the validity rules read it."""
+        tensors = [*self.input_nodes, self.output_node]
+        datatypes = [self._TORCH_DTYPE_TO_CK.get(T.get_layout().dtype) for T in tensors]
+        layouts = [torch_layout_to_ck_layout(T.get_layout()) for T in tensors]
+        return CKTileGemmProblem(
+            *self.get_gemm_problem_size(),
+            *datatypes,
+            *layouts,
+            v2_api=_ck_tile_universal_gemm_v2_api(
+                config.rocm.rocm_home, config.rocm.ck_dir
+            ),
         )
-        a_elements_per_thread = op.tile_m * op.tile_k / threads_per_block
-        b_elements_per_thread = op.tile_n * op.tile_k / threads_per_block
-
-        if op.layout_a == "Row":
-            # K is contiguous tensor dimension
-            a_max_vector_size = max_alignment(
-                op.tile_k, a_elements_per_thread, op.datatype_a
-            )
-            if is_static_int(K) and K % a_max_vector_size != 0:
-                return False
-        elif op.layout_a == "Col":
-            # M is contiguous tensor dimension
-            a_max_vector_size = max_alignment(
-                op.tile_m, a_elements_per_thread, op.datatype_a
-            )
-            if is_static_int(M) and M % a_max_vector_size != 0:
-                return False
-        else:
-            raise AssertionError(f"Invalid layout {op.layout_a=}")
-
-        if op.layout_b == "Row":
-            # N is contiguous tensor dimension
-            b_max_vector_size = max_alignment(
-                op.tile_n, b_elements_per_thread, op.datatype_b
-            )
-            if is_static_int(N) and N % b_max_vector_size != 0:
-                return False
-        elif op.layout_b == "Col":
-            # K is contiguous tensor dimension
-            b_max_vector_size = max_alignment(
-                op.tile_k, b_elements_per_thread, op.datatype_b
-            )
-            if is_static_int(K) and K % b_max_vector_size != 0:
-                return False
-        else:
-            raise AssertionError(f"Invalid layout {op.layout_b=}")
-
-        # the `default` epilogue writes C to memory by 1 tensor element
-        # (divisibility check not necessary)
-        # the `cshuffle` epilogue writes C to memory by 16 bytes
-        # (so the contiguous C dimension size must be divisible by the number of tensor elements in 16 bytes)
-        if op.epilogue == "CShuffle":
-            if (
-                op.layout_c == "Row"
-                and is_static_int(N)
-                and N % (16 / self.ck_dtype_to_size[op.datatype_c]) != 0
-            ):
-                return False
-
-        return True
-
-    def check_warp_tiles(self, op: "CKTileGemmOperation"):
-        if op.tile_m % (op.warp_m * op.warp_tile_m) != 0:
-            return False
-        if op.tile_n % (op.warp_n * op.warp_tile_n) != 0:
-            return False
-        if op.tile_k % (op.warp_k * op.warp_tile_k) != 0:
-            return False
-        return True
-
-    def check_block_tile_size(self, op: "CKTileGemmOperation"):
-        # assuming LDS size is 64KB
-        if op.pipeline == "CompV4":
-            max_block_tile_size = 2**15
-        else:
-            max_block_tile_size = 2**16
-
-        block_tile_size = (
-            self.ck_dtype_to_size[op.datatype_a] * op.tile_m * op.tile_k
-            + self.ck_dtype_to_size[op.datatype_b] * op.tile_n * op.tile_k
-        )
-        if block_tile_size > max_block_tile_size:
-            return False
-        return True
-
-    def check_epilogue(self, op: "CKTileGemmOperation"):
-        """
-        Pre-v2 CShuffleEpilogueProblem takes a memory_operation_enum argument
-        with no default, which we don't emit, so those instances don't compile.
-        ck_tile dropped it one release after it simplified
-        UniversalGemmPipelineProblem, so a snapshot taken between the two is
-        misclassified as supported here; both shipped ROCm releases are on one
-        side or the other.
-        """
-        if op.epilogue == "CShuffle" and not _ck_tile_universal_gemm_v2_api(
-            config.rocm.rocm_home, config.rocm.ck_dir
-        ):
-            return False
-        return True
 
     def filter_op(self, op: "CKTileGemmOperation"):
         """
         Determines whether a given op definition is suitable for the current
         input / output of the operation that this template implements.
 
-        Filter is based on inputs' dtype, layout and statically inferred size.
-
-        Returns None if the op is not suitable, otherwise returns the op to be used.
+        Returns None if no kBatch value makes the instance valid, otherwise the
+        op, which k_batch_choices then expands over the valid kBatch values.
         """
-        if not self.check_epilogue(op):
-            return None
-        if not self.check_dtypes(op):
-            return None
-        if not self.check_layouts(op):
-            return None
-        if not self.check_block_tiles(op):
-            return None
-        if not self.check_alignments(op):
-            return None
-
-        return op
+        problem = self.gemm_problem()
+        if any(is_valid(op, k_batch, problem).valid for k_batch in _K_BATCH_CHOICES):
+            return op
+        return None
 
     def emit_ck_instance(self, op: "CKTileGemmOperation", *, use_v2_api: bool):
         """
@@ -1069,32 +1221,12 @@ class CKTileGemmTemplate(CKTileTemplate):
         """
         Returns a list of k_batch choices for the template.
         """
-        default_choices = (1, 2, 4, 8, 16, 32)
-
-        def check(dim_size, tile_size, is_padded):
-            if (
-                is_static_int(dim_size)
-                and dim_size % tile_size != 0
-                and is_padded == "false"
-            ):
-                return False
-            return True
-
-        _, _, K, _, _, _ = self.size_args()
-        if op.layout_a == "Row" or op.layout_b == "Col":
-            choices = tuple(
-                filter(
-                    lambda k_batch: check(K, op.tile_k * k_batch, op.k_is_padded),
-                    default_choices,
-                )
-            )
-        else:
-            choices = default_choices
-
-        if op.epilogue == "Default":
-            choices = (1,)
-
-        return choices
+        problem = self.gemm_problem()
+        return tuple(
+            k_batch
+            for k_batch in _K_BATCH_CHOICES
+            if is_valid(op, k_batch, problem).valid
+        )
 
     def size_args(self):
         """
