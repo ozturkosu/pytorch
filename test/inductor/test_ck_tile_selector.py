@@ -8,6 +8,7 @@ The on-device behaviour of the same code is covered by test_ck_backend.py.
 
 import contextlib
 import dataclasses
+import json
 import os
 import tempfile
 import unittest
@@ -17,11 +18,17 @@ from unittest.mock import patch
 import sympy
 
 import torch
+import torch.fx
 from torch._inductor import config
-from torch._inductor.codegen.rocm import ck_tile_universal_gemm_template as ck_tile
+from torch._inductor.codegen.rocm import (
+    ck_tile_selection as selection,
+    ck_tile_universal_gemm_template as ck_tile,
+)
 from torch._inductor.codegen.rocm.rocm_kernel import ROCmTemplateCaller
+from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import Buffer, FixedLayout
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -188,6 +195,7 @@ class TestCKTileChoiceIdentity(TestCase):
         self.assertEqual(info["pipeline"], self.op.pipeline)
 
 
+@instantiate_parametrized_tests
 class TestCKTileSourceIdentity(TestCase):
     """
     The rendered source is the cache key of the shared object built from it, so
@@ -239,6 +247,37 @@ class TestCKTileSourceIdentity(TestCase):
     def test_fingerprint_is_unknown_without_headers(self):
         with _fake_ck_dir(None):
             self.assertEqual(self._fingerprint(), "unknown")
+
+    @parametrize(
+        "arch,target_id",
+        [
+            ("gfx90a", "0x090a"),
+            ("gfx942:sramecc+:xnack-", "0x0942"),
+            ("gfx950", "0x0950"),
+            ("gfx1250", "0x1250"),
+        ],
+    )
+    def test_source_names_the_target_before_the_headers(self, arch, target_id):
+        # ck_tile's host-side support check describes the wrong kernel unless
+        # the host pass knows the target too.
+        with (
+            _fake_ck_dir(self._HEADERS),
+            _v2_api(),
+            config.patch({"rocm.arch": [arch]}),
+        ):
+            template = _make_template()
+            graph = GraphLowering(torch.fx.symbolic_trace(torch.nn.Identity()))
+            graph.graph_inputs.update({n.get_name(): n for n in template.input_nodes})
+            with V.set_graph_handler(graph):
+                kernel = template.generate(op=template.gen_ops()[0], kBatch=1)
+                source = kernel.bmreq.source_code
+        define = f"#define CK_CMAKE_GPU_TARGET_IDS {target_id}\n"
+        self.assertEqual(source.count(define), 1)
+        self.assertLess(source.index(define), source.index("#include"))
+
+    def test_an_unknown_target_is_not_named(self):
+        with config.patch({"rocm.arch": ["gfx1100"]}):
+            self.assertEqual(_make_template()._target_id_define(), "")
 
 
 @instantiate_parametrized_tests
@@ -704,6 +743,191 @@ class TestCKTileWorkspaceSizeQuery(TestCase):
         code = _render_kernel_launch(use_v2_api=False)
         self.assertLess(code.index("const auto Run = "), code.index("IsSupported"))
         self.assertLess(code.index("IsSupported"), code.index("TailHandler(Run"))
+
+
+_MEM = "Mem-Intrawave-Default-128x128x64"
+_MEM_SHUFFLE = "Mem-Interwave-CShuffle-256x256x64"
+_V3 = "CompV3-Intrawave-Default-64x64x256"
+_V4 = "CompV4-Intrawave-CShuffle-128x128x64"
+
+
+def _gfx1250_families():
+    return {
+        selection.family_id(op)
+        for op in ck_tile.ops(
+            (16, 16, 32),
+            ck_tile._GFX1250_BLOCK_TILES,
+            ck_tile._GFX1250_COMPV4_BLOCK_TILES,
+        )
+    }
+
+
+class TestCKTileSelectionPolicy(TestCase):
+    """config.rocm.ck_tile_selection_policy decides what gen_ops offers."""
+
+    def setUp(self):
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.model_path = os.path.join(directory.name, "model.json")
+        self.write_model()
+
+    def write_model(self, **overrides):
+        entry = {
+            "arch": "gfx1250",
+            "dtype": "BF16",
+            "layout": "RRR",
+            "catalog": selection.catalog_hash(_gfx1250_families()),
+            "pad_mode": "exact",
+            "fixed": [_V4, _MEM, _V3],
+            "tree": {
+                "feature": "log_k",
+                "threshold": 10.0,
+                "left": {"rank": [_MEM, _V3]},
+                "right": {"rank": [_V3, _MEM_SHUFFLE]},
+            },
+            "table": {
+                "neighbours": 1,
+                "families": [_MEM, _V3],
+                "rows": [
+                    {"shape": [256, 256, 256], "slowdown": [0.0, 0.5]},
+                    {"shape": [4096, 4096, 4096], "slowdown": [0.5, 0.0]},
+                ],
+            },
+            "cost": {
+                _MEM: [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0],
+                _V3: [0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+        } | overrides
+        with open(self.model_path, "w") as f:
+            json.dump({"version": selection.MODEL_VERSION, "entries": [entry]}, f)
+        selection._load_model.cache_clear()
+
+    def gen_ops(self, policy, budget=2, m=1024, n=1024, k=1024, v2_api=True, **rocm):
+        rocm = {
+            "arch": ["gfx1250"],
+            "ck_tile_selection_policy": policy,
+            "ck_tile_selection_budget": budget,
+            "ck_tile_selection_model": self.model_path,
+        } | rocm
+        with (
+            _v2_api(v2_api),
+            config.patch({f"rocm.{key}": value for key, value in rocm.items()}),
+        ):
+            return _make_template(m, n, k, dtype=torch.bfloat16).gen_ops()
+
+    def families(self, *args, **kwargs):
+        return [selection.family_id(op) for op in self.gen_ops(*args, **kwargs)]
+
+    def test_off_never_reaches_the_selection(self):
+        with patch.object(selection, "select", side_effect=AssertionError):
+            self.assertEqual(len(self.gen_ops("off")), 208)
+
+    def test_policies(self):
+        self.assertEqual(self.families("fixed"), [_V4, _MEM])
+        self.assertEqual(self.families("tree", k=1024), [_MEM, _V3])
+        self.assertEqual(self.families("tree", k=2048), [_V3, _MEM_SHUFFLE])
+        self.assertEqual(self.families("tree_anchor", k=2048), [_V3, _V4])
+        self.assertEqual(self.families("table", m=256, n=256, k=512), [_MEM, _V3])
+        self.assertEqual(self.families("table", m=2048, n=4096, k=4096), [_V3, _MEM])
+        self.assertEqual(self.families("cost", k=128), [_MEM, _V3])
+        self.assertEqual(self.families("cost", k=4096), [_V3, _MEM])
+
+    def test_an_anchor_does_not_displace_the_only_slot(self):
+        self.assertEqual(self.families("tree_anchor", budget=1), [_MEM])
+
+    def test_the_budget_counts_builds(self):
+        for policy in selection.POLICIES:
+            for budget in (1, 2, 4, 8, 26):
+                ops = self.gen_ops(policy, budget)
+                self.assertEqual(len(ops), budget)
+                self.assertEqual(
+                    len({selection.descriptor_id(op) for op in ops}), budget
+                )
+        self.assertEqual(len(self.gen_ops("tree", 100)), 26)
+
+    def test_open_slots_go_to_other_pipelines(self):
+        ops = self.gen_ops("tree", 6)
+        self.assertEqual([selection.family_id(op) for op in ops[:2]], [_MEM, _V3])
+        self.assertEqual(len({(op.pipeline, op.epilogue) for op in ops}), 6)
+
+    def test_padding_follows_the_shape(self):
+        for m, n, k, expected in (
+            (1024, 1024, 1024, "p000"),
+            (1000, 1024, 1024, "p000"),
+            (1024, 1000, 1024, "p010"),
+            (1024, 1024, 1000, "p001"),
+            (1000, 1000, 1000, "p011"),
+        ):
+            (op,) = self.gen_ops("tree", 1, m=m, n=n, k=k)
+            self.assertEqual(selection.descriptor_id(op), f"{_MEM}-{expected}")
+
+    def test_shared_padding_uses_one_build_for_all_shapes(self):
+        self.write_model(pad_mode="shared")
+        builds = {
+            selection.descriptor_id(self.gen_ops("tree", 1, m=m, n=n, k=k)[0])
+            for m, n, k in ((1024, 1024, 1024), (1000, 1000, 1000))
+        }
+        self.assertEqual(builds, {f"{_MEM}-p111"})
+
+    def test_an_ineligible_family_gives_up_its_slot(self):
+        self.assertEqual(self.families("fixed", v2_api=False), [_MEM, _V3])
+
+    def test_every_selected_instance_is_valid(self):
+        for policy in selection.POLICIES:
+            for m, n, k in ((1, 8, 8), (7, 8, 16), (333, 504, 72), (1, 4096, 8192)):
+                with (
+                    _v2_api(),
+                    config.patch(
+                        {
+                            "rocm.arch": ["gfx1250"],
+                            "rocm.ck_tile_selection_policy": policy,
+                            "rocm.ck_tile_selection_model": self.model_path,
+                        }
+                    ),
+                ):
+                    template = _make_template(m, n, k, dtype=torch.bfloat16)
+                    ops = template.gen_ops()
+                    self.assertTrue(ops)
+                    for op in ops:
+                        self.assertTrue(template.k_batch_choices(op))
+
+    def test_falls_back_to_sampling(self):
+        expected = self.gen_ops("off", ck_tile_max_profiling_configs=5)
+        self.assertEqual(len(expected), 5)
+
+        def sampled(**kwargs):
+            return self.gen_ops("tree", ck_tile_max_profiling_configs=5, **kwargs)
+
+        self.assertEqual(sampled(ck_tile_selection_model=None), expected)
+        self.write_model(layout="RCR")
+        self.assertEqual(sampled(), expected)
+        self.write_model(catalog="fitted on something else")
+        with self.assertLogs(selection.log, "WARNING"):
+            self.assertEqual(sampled(), expected)
+
+    def test_a_symbolic_dimension_is_sampled(self):
+        symbol = sympy.Symbol("s0", positive=True, integer=True)
+        with patch.object(selection, "select", side_effect=AssertionError):
+            self.assertEqual(len(self.gen_ops("tree", m=symbol)), 208)
+
+    def test_bad_settings_are_reported(self):
+        with self.assertRaisesRegex(ValueError, "Unknown CK-Tile selection policy"):
+            self.gen_ops("best")
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+            self.gen_ops("tree", 0)
+
+    def test_a_model_of_another_version_is_refused(self):
+        with open(self.model_path, "w") as f:
+            json.dump({"version": selection.MODEL_VERSION + 1, "entries": []}, f)
+        selection._load_model.cache_clear()
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.gen_ops("tree")
+
+    def test_descriptor_ids_tell_every_instance_apart(self):
+        ops = [op for op in self.gen_ops("off") if op.layout_repr() == "RRR"]
+        self.assertEqual(len({selection.descriptor_id(op) for op in ops}), len(ops))
+        self.assertLess(len({op.name() for op in ops}), len(ops))
 
 
 if __name__ == "__main__":
