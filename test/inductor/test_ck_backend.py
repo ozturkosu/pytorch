@@ -250,6 +250,44 @@ class TestCKBackend(TestCase):
 
     @unittest.skipIf(not torch.version.hip, "ROCM only")
     @unittest.mock.patch.dict(os.environ, _test_env)
+    def test_max_autotune_cktile_rejected_instance_scores_inf(self):
+        """
+        kBatch = 32 asks for 32 splits of a K that has 16 K warp tiles in it,
+        which ck_tile refuses. Offer the CK-Tile choices with nothing else, in
+        this process: each has to score +inf and leave the ATen choice the
+        winner rather than take the process down with it.
+        """
+        from torch._inductor.codegen.rocm.ck_tile_universal_gemm_template import (
+            CKTileGemmTemplate,
+        )
+
+        tensor_options = {"device": "cuda", "dtype": torch.bfloat16}
+
+        a = torch.rand(2240, 256, **tensor_options)
+        b = torch.rand(256, 2048, **tensor_options)
+        expected = a @ b
+
+        with (
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "autotune_in_subproc": False,
+                    "max_autotune_gemm_backends": "ATen,CKTILE",
+                    "compile_threads": 16,
+                    "rocm.ck_tile_max_profiling_configs": 2,
+                    "rocm.ck_dir": self.ck_dir,
+                }
+            ),
+            patch.object(CKTileGemmTemplate, "k_batch_choices", lambda self, op: (32,)),
+            tf32_off(),
+        ):
+            compiled_mm = torch.compile(lambda x, w: x @ w, dynamic=False)
+            actual = compiled_mm(a, b)
+
+        torch.testing.assert_close(actual, expected)
+
+    @unittest.skipIf(not torch.version.hip, "ROCM only")
+    @unittest.mock.patch.dict(os.environ, _test_env)
     @parametrize("num_gemms", (1, 2))
     @skipIfRocmVersionLessThan((10, 3))
     def test_max_autotune_ck_backend_cpp_wrapper(self, num_gemms):
