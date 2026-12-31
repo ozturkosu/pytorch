@@ -178,8 +178,8 @@ def pick(
     """At most `budget` of the eligible `ops`, one per family, in ranked order.
 
     With a `reserve`, the last slot of a budget of two or more goes to its first
-    eligible family not already chosen. Slots the ranking leaves open go to the pipeline and epilogue combinations
-    that are represented least.
+    eligible family not already chosen. Slots the ranking leaves open go to the
+    pipeline and epilogue combinations that are represented least.
     """
     families: dict[str, list[Any]] = {}
     for op in ops:

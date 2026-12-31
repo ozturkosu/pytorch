@@ -117,6 +117,16 @@ def _ck_tile_gemm_header_fingerprint(rocm_home: str | None, ck_dir: str | None) 
     return digest.hexdigest()[:32]
 
 
+# ck_tile::core::arch::amdgcn_target_id of the targets with a matrix core.
+_CK_TILE_TARGET_IDS = {
+    "gfx908": 0x0908,
+    "gfx90a": 0x090A,
+    "gfx942": 0x0942,
+    "gfx950": 0x0950,
+    "gfx1250": 0x1250,
+}
+
+
 def _resolved_target_arch() -> str:
     """The GPU target the generated source is compiled for, or "unknown".
 
@@ -881,6 +891,20 @@ class CKTileGemmTemplate(CKTileTemplate):
     def _is_gfx1250(self) -> bool:
         return self._target_arch() == "gfx1250"
 
+    def _target_id_define(self) -> str:
+        """Names the compile target to ck_tile, for both compiler passes.
+
+        ck_tile picks its warp-level kernel from this macro. Without it the host
+        pass describes the kernel for no GPU at all: the default epilogue then
+        reports a C vector size of 0, and IsSupportedArgument computes N % 0.
+        Must precede every ck_tile include. Releases that do not know the macro
+        ignore it.
+        """
+        target_id = _CK_TILE_TARGET_IDS.get(self._target_arch())
+        if target_id is None:
+            return ""
+        return f"#define CK_CMAKE_GPU_TARGET_IDS {target_id:#06x}\n"
+
     def header(self) -> IndentedBuffer:
         res = super().header()
         res.splice(
@@ -1203,6 +1227,7 @@ class CKTileGemmTemplate(CKTileTemplate):
             version_comment = (
                 "#define CK_TILE_USE_WMMA 1\n#define CK_USE_GFX1250\n" + version_comment
             )
+        version_comment = self._target_id_define() + version_comment
 
         kernel_launch = self._template_from_string(self.gemm_kernel_launch).render(
             instance_namespace=op.name(),

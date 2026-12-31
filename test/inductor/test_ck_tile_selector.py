@@ -18,14 +18,17 @@ from unittest.mock import patch
 import sympy
 
 import torch
+import torch.fx
 from torch._inductor import config
 from torch._inductor.codegen.rocm import (
     ck_tile_selection as selection,
     ck_tile_universal_gemm_template as ck_tile,
 )
 from torch._inductor.codegen.rocm.rocm_kernel import ROCmTemplateCaller
+from torch._inductor.graph import GraphLowering
 from torch._inductor.ir import Buffer, FixedLayout
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -192,6 +195,7 @@ class TestCKTileChoiceIdentity(TestCase):
         self.assertEqual(info["pipeline"], self.op.pipeline)
 
 
+@instantiate_parametrized_tests
 class TestCKTileSourceIdentity(TestCase):
     """
     The rendered source is the cache key of the shared object built from it, so
@@ -243,6 +247,37 @@ class TestCKTileSourceIdentity(TestCase):
     def test_fingerprint_is_unknown_without_headers(self):
         with _fake_ck_dir(None):
             self.assertEqual(self._fingerprint(), "unknown")
+
+    @parametrize(
+        "arch,target_id",
+        [
+            ("gfx90a", "0x090a"),
+            ("gfx942:sramecc+:xnack-", "0x0942"),
+            ("gfx950", "0x0950"),
+            ("gfx1250", "0x1250"),
+        ],
+    )
+    def test_source_names_the_target_before_the_headers(self, arch, target_id):
+        # ck_tile's host-side support check describes the wrong kernel unless
+        # the host pass knows the target too.
+        with (
+            _fake_ck_dir(self._HEADERS),
+            _v2_api(),
+            config.patch({"rocm.arch": [arch]}),
+        ):
+            template = _make_template()
+            graph = GraphLowering(torch.fx.symbolic_trace(torch.nn.Identity()))
+            graph.graph_inputs.update({n.get_name(): n for n in template.input_nodes})
+            with V.set_graph_handler(graph):
+                kernel = template.generate(op=template.gen_ops()[0], kBatch=1)
+                source = kernel.bmreq.source_code
+        define = f"#define CK_CMAKE_GPU_TARGET_IDS {target_id}\n"
+        self.assertEqual(source.count(define), 1)
+        self.assertLess(source.index(define), source.index("#include"))
+
+    def test_an_unknown_target_is_not_named(self):
+        with config.patch({"rocm.arch": ["gfx1100"]}):
+            self.assertEqual(_make_template()._target_id_define(), "")
 
 
 @instantiate_parametrized_tests
