@@ -3637,6 +3637,19 @@ class rocm:
     # For CK-Tile Kernels
     ck_tile_max_profiling_configs: int | None = None
 
+    # How to choose the CK-Tile instances to profile for a static GEMM shape: "off" samples up to
+    # ck_tile_max_profiling_configs of them, any other value names a policy in
+    # codegen/rocm/ck_tile_selection.py. Shapes the model does not cover are sampled as with "off".
+    ck_tile_selection_policy: Literal[
+        "off", "fixed", "tree", "tree_anchor", "table", "cost"
+    ] = "off"
+
+    # Number of CK-Tile instances a selection policy may build per GEMM
+    ck_tile_selection_budget: int = 4
+
+    # Path to the model file the selection policy reads
+    ck_tile_selection_model: str | None = None
+
     # Flag to use a short list of CK instances which perform well across a variety of shapes.
     # Currently RCR and F16 only
     use_preselected_instances: bool = False

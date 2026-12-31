@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 import torch
 from torch._inductor import config
+from torch._inductor.codegen.rocm import ck_tile_selection
 from torch._inductor.codegen.rocm.ck_tile_template import CKTileTemplate
 from torch._inductor.codegen.rocm.compile_command import _rocm_header_search_dirs
 from torch._inductor.codegen.rocm.rocm_kernel import ROCmTemplateKernel
@@ -114,6 +115,16 @@ def _ck_tile_gemm_header_fingerprint(rocm_home: str | None, ck_dir: str | None) 
         return _UNKNOWN
     # Half a sha256 is far more than this needs and keeps the comment readable.
     return digest.hexdigest()[:32]
+
+
+# ck_tile::core::arch::amdgcn_target_id of the targets with a matrix core.
+_CK_TILE_TARGET_IDS = {
+    "gfx908": 0x0908,
+    "gfx90a": 0x090A,
+    "gfx942": 0x0942,
+    "gfx950": 0x0950,
+    "gfx1250": 0x1250,
+}
 
 
 def _resolved_target_arch() -> str:
@@ -880,6 +891,20 @@ class CKTileGemmTemplate(CKTileTemplate):
     def _is_gfx1250(self) -> bool:
         return self._target_arch() == "gfx1250"
 
+    def _target_id_define(self) -> str:
+        """Names the compile target to ck_tile, for both compiler passes.
+
+        ck_tile picks its warp-level kernel from this macro. Without it the host
+        pass describes the kernel for no GPU at all: the default epilogue then
+        reports a C vector size of 0, and IsSupportedArgument computes N % 0.
+        Must precede every ck_tile include. Releases that do not know the macro
+        ignore it.
+        """
+        target_id = _CK_TILE_TARGET_IDS.get(self._target_arch())
+        if target_id is None:
+            return ""
+        return f"#define CK_CMAKE_GPU_TARGET_IDS {target_id:#06x}\n"
+
     def header(self) -> IndentedBuffer:
         res = super().header()
         res.splice(
@@ -1202,6 +1227,7 @@ class CKTileGemmTemplate(CKTileTemplate):
             version_comment = (
                 "#define CK_TILE_USE_WMMA 1\n#define CK_USE_GFX1250\n" + version_comment
             )
+        version_comment = self._target_id_define() + version_comment
 
         kernel_launch = self._template_from_string(self.gemm_kernel_launch).render(
             instance_namespace=op.name(),
@@ -1262,6 +1288,10 @@ class CKTileGemmTemplate(CKTileTemplate):
             # stratified branch below would divide by the number of strata.
             log.debug("no ck tile instances passed the filter")
             return []
+        selected = self._select_ops(instances, filtered_instances)
+        if selected is not None:
+            log.debug("selected %d ck instances: %s", len(selected), selected)
+            return selected
         # NB: when using a fixed list order, most likely we will pick the subset of instances
         # which are very similar to each other. Stratified sampling ensures coverage of
         # different pipeline/epilogue combinations while still randomizing within each stratum.
@@ -1305,6 +1335,35 @@ class CKTileGemmTemplate(CKTileTemplate):
             chosen_instances,
         )
         return chosen_instances
+
+    def _select_ops(self, instances, eligible):
+        """
+        The instances config.rocm.ck_tile_selection_policy picks, best first, or
+        None to sample as if the policy were "off".
+        """
+        policy = config.rocm.ck_tile_selection_policy
+        if policy == "off":
+            return None
+        problem = self.gemm_problem()
+        if not all(is_static_int(d) for d in (problem.M, problem.N, problem.K)):
+            return None
+        op = eligible[0]
+        request = ck_tile_selection.SelectionRequest(
+            arch=self._target_arch(),
+            dtype=op.datatype_a,
+            layout=op.layout_repr(),
+            M=int(problem.M),
+            N=int(problem.N),
+            K=int(problem.K),
+        )
+        return ck_tile_selection.select(
+            eligible,
+            map(ck_tile_selection.family_id, instances),
+            request,
+            policy,
+            config.rocm.ck_tile_selection_budget,
+            config.rocm.ck_tile_selection_model,
+        )
 
     @staticmethod
     def add_choices(
