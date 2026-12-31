@@ -645,5 +645,66 @@ class TestCKTileSymbolicShapes(TestCase):
             self.assertEqual(len(_make_template(n=self._SYMBOL).gen_ops()), 112)
 
 
+def _render_kernel_launch(use_v2_api: bool) -> str:
+    template = ck_tile.CKTileGemmTemplate
+    return template._template_from_string(template.gemm_kernel_launch).render(
+        instance_namespace="test_ns", use_v2_api=use_v2_api
+    )
+
+
+@instantiate_parametrized_tests
+class TestCKTileWorkspaceSizeQuery(TestCase):
+    """
+    The paths that do not benchmark a choice (a single choice, deterministic
+    mode, AOTInductor) call the generated function once to ask for its
+    workspace size and never call it again until inference. That query is the
+    only place an instance ck_tile refuses can be reported at compile time, so
+    the rendered source has to answer it with the host check rather than
+    before it, in both of the APIs it renders for.
+
+    This asserts the shape of the rendered text. Compiling it needs a ROCm
+    toolchain and the ck_tile headers; test_ck_backend.py does that.
+    """
+
+    @parametrize("use_v2_api", (True, False))
+    def test_the_check_runs_before_the_workspace_answer(self, use_v2_api):
+        code = _render_kernel_launch(use_v2_api)
+        self.assertLess(
+            code.index("IsSupportedArgument"), code.index("*workspace_size = 0;")
+        )
+
+    @parametrize("use_v2_api", (True, False))
+    def test_the_query_answers_with_the_check(self, use_v2_api):
+        code = _render_kernel_launch(use_v2_api)
+        start = code.index("if (workspace_size_query) {")
+        answer = code[start : code.index("\n        }", start)]
+        self.assertIn("*workspace_size = 0;", answer)
+        self.assertIn("return is_supported ? 0 : 1;", answer)
+
+    @parametrize("use_v2_api", (True, False))
+    def test_the_query_does_not_launch_the_kernel(self, use_v2_api):
+        # Whatever the API, the query flag is read between the check and the
+        # launch, so a query returns without running the GEMM.
+        code = _render_kernel_launch(use_v2_api)
+        checked = code.index("IsSupportedArgument")
+        launched = code.index("launch_kernel")
+        self.assertLess(checked, code.index("workspace_size_query", checked))
+        self.assertLess(code.index("workspace_size_query", checked), launched)
+
+    @parametrize("use_v2_api", (True, False))
+    def test_the_execution_path_still_throws(self, use_v2_api):
+        # The call that runs the GEMM discards the return code, so an invalid
+        # argument there has to stay an exception.
+        code = _render_kernel_launch(use_v2_api)
+        self.assertIn('throw std::runtime_error("invalid argument");', code)
+
+    def test_the_pre_v2_check_runs_inside_the_tail_handler(self):
+        # Before the v2 API the kernel type depends on the tail number, so it
+        # only exists inside the lambda the tail handler calls.
+        code = _render_kernel_launch(use_v2_api=False)
+        self.assertLess(code.index("const auto Run = "), code.index("IsSupported"))
+        self.assertLess(code.index("IsSupported"), code.index("TailHandler(Run"))
+
+
 if __name__ == "__main__":
     run_tests()

@@ -729,24 +729,27 @@ class CKTileGemmTemplate(CKTileTemplate):
            kBatch
         };
 
-        if (workspace_size) {
-            *workspace_size = 0;
-            return 0;
-        }
+        // The workspace size query is the only call the untimed paths make
+        // before the first inference, so it is where an instance ck_tile
+        // cannot run has to be reported. Run the host-side check first and
+        // answer the query with a nonzero return code when it fails; the
+        // caller turns that into an error at compile time.
+        const bool workspace_size_query = workspace_size != nullptr;
+        bool is_supported = false;
 
         {% if use_v2_api %}
         using Kernel = {{instance_namespace}}::Kernel;
 
-        if (!Kernel::IsSupportedArgument(kargs)) {
-            throw std::runtime_error("invalid argument");
+        is_supported = Kernel::IsSupportedArgument(kargs);
+        if (is_supported && !workspace_size_query) {
+            auto stream_config = ck_tile::stream_config{stream};
+            auto grid_size = Kernel::GridSize(M, N, kBatch);
+            auto block_size = Kernel::BlockSize();
+            constexpr auto lds_bytes = 0;
+            constexpr auto kBlockPerCU = 1;
+            auto gemm = ck_tile::make_kernel<kBlockPerCU>(Kernel{}, grid_size, block_size, lds_bytes, kargs);
+            ck_tile::launch_kernel(stream_config, gemm);
         }
-        auto stream_config = ck_tile::stream_config{stream};
-        auto grid_size = Kernel::GridSize(M, N, kBatch);
-        auto block_size = Kernel::BlockSize();
-        constexpr auto lds_bytes = 0;
-        constexpr auto kBlockPerCU = 1;
-        auto gemm = ck_tile::make_kernel<kBlockPerCU>(Kernel{}, grid_size, block_size, lds_bytes, kargs);
-        ck_tile::launch_kernel(stream_config, gemm);
         {% else %}
         using {{instance_namespace}}::BaseGemmPipeline;
         using {{instance_namespace}}::TilePartitioner;
@@ -759,15 +762,17 @@ class CKTileGemmTemplate(CKTileTemplate):
         const bool has_hot_loop            = BaseGemmPipeline::BlockHasHotloop(num_loop);
         const ck_tile::TailNumber tail_num = BaseGemmPipeline::GetBlockLoopTailNum(num_loop);
 
+        // The tail handler is what resolves the kernel type, so the check runs
+        // inside it even when all the caller asked for is the workspace size.
         const auto Run = [&](const auto has_hot_loop_, const auto tail_number_) {
             constexpr bool has_hot_loop_v = has_hot_loop_.value;
             constexpr auto tail_number_v = tail_number_.value;
 
             using Kernel = {{instance_namespace}}::Kernel<has_hot_loop_v, tail_number_v>;
 
-            if (!Kernel::IsSupportedArgument(kargs)) {
-                // we do our best to statically avoid this case in filter_op
-                throw std::runtime_error("invalid argument");
+            is_supported = Kernel::IsSupportedArgument(kargs);
+            if (!is_supported || workspace_size_query) {
+                return;
             }
             auto stream_config = ck_tile::stream_config{stream};
             auto grid_size = Kernel::GridSize(M, N, kBatch);
@@ -780,6 +785,17 @@ class CKTileGemmTemplate(CKTileTemplate):
 
         BaseGemmPipeline::TailHandler(Run, has_hot_loop, tail_num);
         {% endif %}
+
+        if (workspace_size_query) {
+            *workspace_size = 0;
+            return is_supported ? 0 : 1;
+        }
+        if (!is_supported) {
+            // we do our best to statically avoid this case in filter_op, and
+            // the return code above is what the untimed paths see; this is the
+            // execution path, whose caller discards the return code
+            throw std::runtime_error("invalid argument");
+        }
     """
 
     gemm_template = r"""{{version_comment}}
