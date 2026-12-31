@@ -2,9 +2,14 @@
 """
 Tests for the CK-Tile GEMM kernel selection that need neither ROCm, nor a GPU,
 nor the Composable Kernel package: the code under test is plain Python over
-plain data.
+plain data, and the ck_tile header probes are pointed at temporary directories.
 The on-device behaviour of the same code is covered by test_ck_backend.py.
 """
+
+import contextlib
+import os
+import tempfile
+import unittest
 
 import torch
 from torch._inductor import config
@@ -52,6 +57,25 @@ def _make_caller(template, op, source_hash="source", **runtime_args):
         template=template,
         info_kwargs={"op": op, **runtime_args},
     )
+
+
+@contextlib.contextmanager
+def _fake_ck_dir(gemm_headers: dict[str, str] | None):
+    """A CK directory holding the given ck_tile GEMM headers, and nothing else."""
+    ck_tile._ck_tile_gemm_header_fingerprint.cache_clear()
+    try:
+        with tempfile.TemporaryDirectory() as ck_dir:
+            for relative_path, body in (gemm_headers or {}).items():
+                path = os.path.join(
+                    ck_dir, "include", ck_tile._CK_TILE_GEMM_HEADER_DIR, relative_path
+                )
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write(body)
+            with config.patch({"rocm.rocm_home": ck_dir, "rocm.ck_dir": ck_dir}):
+                yield
+    finally:
+        ck_tile._ck_tile_gemm_header_fingerprint.cache_clear()
 
 
 @instantiate_parametrized_tests
@@ -103,6 +127,59 @@ class TestCKTileChoiceIdentity(TestCase):
         self.assertEqual(info["kBatch"], k_batch)
         # The instance fields are still reported alongside it.
         self.assertEqual(info["pipeline"], self.op.pipeline)
+
+
+class TestCKTileSourceIdentity(TestCase):
+    """
+    The rendered source is the cache key of the shared object built from it, so
+    it has to name the things the generated code depends on by path rather than
+    by value: the GPU target and the ck_tile GEMM headers.
+    """
+
+    _KERNEL_HEADER = ck_tile._CK_TILE_UNIVERSAL_GEMM_KERNEL_HEADER
+    _HEADERS = {
+        _KERNEL_HEADER: "// universal gemm kernel v1\n",
+        "pipeline/gemm_pipeline_problem.hpp": "// pipeline problem\n",
+    }
+
+    def _fingerprint(self):
+        return ck_tile._ck_tile_gemm_header_fingerprint(
+            config.rocm.rocm_home, config.rocm.ck_dir
+        )
+
+    def test_comment_carries_target_arch_and_header_fingerprint(self):
+        with _fake_ck_dir(self._HEADERS), config.patch({"rocm.arch": ["gfx950"]}):
+            comment = ck_tile.CKTileGemmTemplate.version_comment(ck_tile.ops()[0])
+            self.assertIn("* target_arch=gfx950", comment)
+            self.assertIn(f"* ck_tile_gemm_headers={self._fingerprint()}", comment)
+
+    def test_target_arch_is_unknown_without_a_device_or_a_configured_arch(self):
+        # On a host without a ROCm device there is nothing to resolve
+        # --offload-arch=native to, and saying so beats naming the wrong target.
+        if torch.version.hip and torch.cuda.is_available():
+            raise unittest.SkipTest("a ROCm device resolves the native target")
+        with config.patch({"rocm.arch": []}):
+            self.assertEqual(ck_tile._resolved_target_arch(), "unknown")
+
+    def test_fingerprint_follows_kernel_header_contents(self):
+        # Same byte count, different bytes: only the digest of the universal
+        # GEMM kernel header can tell these two installations apart.
+        with _fake_ck_dir(self._HEADERS):
+            baseline = self._fingerprint()
+        edited = dict(self._HEADERS)
+        edited[self._KERNEL_HEADER] = "// universal gemm kernel v2\n"
+        with _fake_ck_dir(edited):
+            self.assertNotEqual(baseline, self._fingerprint())
+
+    def test_fingerprint_follows_the_header_listing(self):
+        with _fake_ck_dir(self._HEADERS):
+            baseline = self._fingerprint()
+        with _fake_ck_dir({**self._HEADERS, "pipeline/new_pipeline.hpp": "// new\n"}):
+            self.assertNotEqual(baseline, self._fingerprint())
+
+    def test_fingerprint_is_unknown_without_headers(self):
+        with _fake_ck_dir(None):
+            self.assertEqual(self._fingerprint(), "unknown")
 
 
 if __name__ == "__main__":

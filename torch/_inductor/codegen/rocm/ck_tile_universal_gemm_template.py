@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs, disable-error-code="attr-defined, valid-type"
 import functools
+import hashlib
 import logging
 import os
 import random
@@ -16,7 +17,7 @@ from torch._inductor.codegen.rocm.rocm_template import ArgInfo
 from torch._inductor.ir import Buffer, Layout
 from torch.utils._ordered_set import OrderedSet
 
-from ...utils import IndentedBuffer
+from ...utils import IndentedBuffer, rocm_gfx_arch
 
 
 log = logging.getLogger(__name__)
@@ -28,9 +29,13 @@ GEMM_DTYPES = (
     CKTileTemplate._TORCH_DTYPE_TO_CK[torch.bfloat16],
 )
 
+_CK_TILE_GEMM_HEADER_DIR = "ck_tile/ops/gemm"
 _CK_TILE_PIPELINE_PROBLEM_HEADER = "ck_tile/ops/gemm/pipeline/gemm_pipeline_problem.hpp"
+# Relative to _CK_TILE_GEMM_HEADER_DIR.
+_CK_TILE_UNIVERSAL_GEMM_KERNEL_HEADER = "kernel/universal_gemm_kernel.hpp"
 _STRUCT_ANCHOR = "struct UniversalGemmPipelineProblem"
 _SCHEDULER_PARAM = "GemmPipelineScheduler Scheduler_"
+_UNKNOWN = "unknown"
 
 
 def _header_has_v2_universal_gemm_pipeline(header_text: str) -> bool | None:
@@ -58,12 +63,69 @@ def _header_has_v2_universal_gemm_pipeline(header_text: str) -> bool | None:
     return None
 
 
-def _find_ck_tile_header(rocm_home: str | None, ck_dir: str | None) -> str | None:
+def _find_ck_tile_path(
+    rocm_home: str | None, ck_dir: str | None, relative_path: str
+) -> str | None:
+    """Resolve a path under ck_tile the way the compiler resolves an include."""
     for include_dir in _rocm_header_search_dirs(rocm_home, ck_dir):
-        header_path = os.path.join(include_dir, _CK_TILE_PIPELINE_PROBLEM_HEADER)
-        if os.path.exists(header_path):
-            return header_path
+        path = os.path.join(include_dir, relative_path)
+        if os.path.exists(path):
+            return path
     return None
+
+
+def _find_ck_tile_header(rocm_home: str | None, ck_dir: str | None) -> str | None:
+    return _find_ck_tile_path(rocm_home, ck_dir, _CK_TILE_PIPELINE_PROBLEM_HEADER)
+
+
+@functools.cache
+def _ck_tile_gemm_header_fingerprint(rocm_home: str | None, ck_dir: str | None) -> str:
+    """Digest of the installed ck_tile GEMM headers, or "unknown".
+
+    The generated source includes these headers by path, so neither the source
+    nor the compile command changes when their contents do, and a shared object
+    built from the previous headers stays in the cache after the CK package is
+    upgraded in place. Digests the sorted (relative path, size) listing of the
+    GEMM op tree plus the bytes of the universal GEMM kernel header, which is
+    the header whose host-side checks decide whether an instance can run.
+    """
+    gemm_dir = _find_ck_tile_path(rocm_home, ck_dir, _CK_TILE_GEMM_HEADER_DIR)
+    if gemm_dir is None:
+        return _UNKNOWN
+    digest = hashlib.sha256()
+    try:
+        listing = sorted(
+            (os.path.relpath(path, gemm_dir), os.path.getsize(path))
+            for path in (
+                os.path.join(dirpath, filename)
+                for dirpath, _, filenames in os.walk(gemm_dir)
+                for filename in filenames
+            )
+        )
+        for relative_path, size in listing:
+            digest.update(f"{relative_path}:{size}\n".encode())
+        kernel_header = os.path.join(gemm_dir, _CK_TILE_UNIVERSAL_GEMM_KERNEL_HEADER)
+        if os.path.exists(kernel_header):
+            with open(kernel_header, "rb") as f:
+                digest.update(f.read())
+    except OSError as e:
+        log.warning("Could not fingerprint the ck_tile GEMM headers (%s)", e)
+        return _UNKNOWN
+    # Half a sha256 is far more than this needs and keeps the comment readable.
+    return digest.hexdigest()[:32]
+
+
+def _resolved_target_arch() -> str:
+    """The GPU target the generated source is compiled for, or "unknown".
+
+    With an empty `config.rocm.arch` the compile command carries
+    `--offload-arch=native`, which names a different target on every host, so
+    resolve it here. Feature suffixes are stripped, as everywhere else Inductor
+    compares ROCm targets.
+    """
+    if config.rocm.arch:
+        return ",".join(config.rocm.arch)
+    return rocm_gfx_arch() or _UNKNOWN
 
 
 @functools.cache
@@ -847,6 +909,30 @@ class CKTileGemmTemplate(CKTileTemplate):
         )
         return rendered_definition
 
+    @classmethod
+    def version_comment(cls, op: "CKTileGemmOperation") -> str:
+        """The header comment of the rendered source.
+
+        The source is the cache key of the shared object built from it, so what
+        the generated code depends on without spelling it out belongs here: the
+        resolved GPU target and the ck_tile GEMM headers.
+        """
+        header_fingerprint = _ck_tile_gemm_header_fingerprint(
+            config.rocm.rocm_home, config.rocm.ck_dir
+        )
+        return rf"""/**
+* Generated code for CK inductor backend
+* See {cls.__module__}.{cls.__qualname__}
+*
+* Template instance {op}
+*
+* {torch.__version__=}
+* torch.version.git_version={getattr(torch.version, "git_version", "None")}
+* target_arch={_resolved_target_arch()}
+* ck_tile_gemm_headers={header_fingerprint}
+*/
+"""
+
     def render(  # type: ignore[override]
         self, kernel: ROCmTemplateKernel, op: "CKTileGemmOperation", **kwargs
     ) -> str:
@@ -869,16 +955,7 @@ class CKTileGemmTemplate(CKTileTemplate):
         )
         instance_definition = self.emit_ck_instance(op, use_v2_api=use_v2_api)
 
-        version_comment = rf"""/**
-* Generated code for CK inductor backend
-* See {type(self).__module__}.{type(self).__qualname__}
-*
-* Template instance {op}
-*
-* {torch.__version__=}
-* torch.version.git_version={getattr(torch.version, "git_version", "None")}
-*/
-"""
+        version_comment = self.version_comment(op)
 
         kernel_launch = self._template_from_string(self.gemm_kernel_launch).render(
             instance_namespace=op.name(),
